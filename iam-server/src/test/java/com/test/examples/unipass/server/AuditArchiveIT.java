@@ -8,9 +8,12 @@ import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.mockito.Mockito;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -228,6 +231,121 @@ class AuditArchiveIT {
         1,
         jdbc.queryForObject(
             "SELECT count(*) FROM audit_archive_batch WHERE id=?", Integer.class, system.id()));
+  }
+
+  private int monthPartitions() {
+    return jdbc.queryForObject(
+        "SELECT count(*) FROM pg_inherits WHERE inhparent='audit_archive'::regclass",
+        Integer.class);
+  }
+
+  private List<String> monthPartitionNames() {
+    return jdbc.queryForList(
+        "SELECT relname FROM pg_class WHERE relname LIKE 'audit_archive_y%' ORDER BY relname",
+        String.class);
+  }
+
+  @Test
+  void archiveCreatesMonthPartitionsLazilyAndReusesThem() {
+    UUID september = audit("ROLE_GRANTED", Instant.parse("2025-09-15T10:00:00Z"));
+    UUID april = audit("ROLE_REVOKED", Instant.parse("2026-04-02T10:00:00Z"));
+    var first = maintenance.archive(operator(), NOW.minus(Duration.ofDays(180)), 100, null);
+    assertNotNull(first);
+    assertEquals(2, monthPartitions());
+    assertEquals(
+        List.of("audit_archive_y2025m09", "audit_archive_y2026m04"), monthPartitionNames());
+    assertEquals(
+        "audit_archive_y2025m09",
+        jdbc.queryForObject(
+            "SELECT tableoid::regclass::text FROM audit_archive WHERE id=?",
+            String.class,
+            september));
+    assertEquals(
+        "audit_archive_y2026m04",
+        jdbc.queryForObject(
+            "SELECT tableoid::regclass::text FROM audit_archive WHERE id=?", String.class, april));
+    // A later batch in an unseen month creates only that month; existing partitions are reused.
+    UUID january = audit("ROLE_GRANTED", Instant.parse("2026-01-10T00:00:00Z"));
+    var second = maintenance.archive(operator(), NOW.minus(Duration.ofDays(180)), 100, null);
+    assertNotNull(second);
+    assertEquals(3, monthPartitions());
+    assertEquals(
+        List.of("audit_archive_y2025m09", "audit_archive_y2026m01", "audit_archive_y2026m04"),
+        monthPartitionNames());
+    assertEquals(
+        "audit_archive_y2026m01",
+        jdbc.queryForObject(
+            "SELECT tableoid::regclass::text FROM audit_archive WHERE id=?",
+            String.class,
+            january));
+    // An empty month of candidates produces no new partition.
+    assertNull(archives.archive(NOW.minus(Duration.ofDays(180)), 100));
+    assertEquals(3, monthPartitions());
+    // Integrity checks and restores span partitions transparently.
+    assertTrue(archives.verify(first.id()).intact());
+    assertTrue(archives.verify(second.id()).intact());
+    assertEquals(2, maintenance.restore(operator(), first.id(), null));
+    assertEquals(1, maintenance.restore(operator(), second.id(), null));
+  }
+
+  @Test
+  void restoredThenReArchivedRowFailsLoudlyAndRollsBack() {
+    UUID row = audit("ROLE_GRANTED", NOW.minus(Duration.ofDays(200)));
+    var batch = maintenance.archive(operator(), NOW.minus(Duration.ofDays(180)), 100, null);
+    assertNotNull(batch);
+    assertEquals(1, maintenance.restore(operator(), batch.id(), null));
+    int batchesBefore = archives.batches(100).size();
+    assertThrows(
+        DataAccessException.class,
+        () -> maintenance.archive(operator(), NOW.minus(Duration.ofDays(180)), 100, null));
+    assertEquals(batchesBefore, archives.batches(100).size());
+    assertNotNull(jdbc.queryForObject("SELECT id FROM auth_audit WHERE id=?", UUID.class, row));
+    assertEquals(1, archived());
+  }
+
+  @Test
+  void concurrentArchivalsSerializeOnTheTransactionLock() throws Exception {
+    audit("ROLE_GRANTED", NOW.minus(Duration.ofDays(200)));
+    var gate = pg.getPostgresDatabase().getConnection();
+    gate.setAutoCommit(false);
+    var pool = Executors.newSingleThreadExecutor();
+    try (var statement = gate.createStatement()) {
+      statement.execute(
+          "SELECT pg_advisory_xact_lock(hashtextextended('unipass.audit.archive-write', 131))");
+      var future = pool.submit(() -> archives.archive(NOW.minus(Duration.ofDays(180)), 100));
+      Thread.sleep(300);
+      assertFalse(future.isDone(), "a second archival must wait for the transaction lock");
+      gate.rollback();
+      assertNotNull(future.get(10, TimeUnit.SECONDS));
+      assertEquals(1, archived());
+    } finally {
+      pool.shutdownNow();
+      gate.close();
+    }
+  }
+
+  @Test
+  void upgradeMovesExistingArchiveRowsIntoMonthPartitions() {
+    Flyway.configure().dataSource(jdbc.getDataSource()).cleanDisabled(false).load().clean();
+    Flyway.configure().dataSource(jdbc.getDataSource()).target("20").load().migrate();
+    UUID id = UUID.randomUUID();
+    UUID batchId = UUID.randomUUID();
+    jdbc.update(
+        "INSERT INTO audit_archive(id,action,trace_id,created_at,archived_at,batch_id) VALUES (?,?,?,?,?,?)",
+        id,
+        "ROLE_GRANTED",
+        UUID.randomUUID(),
+        Timestamp.from(Instant.parse("2025-09-15T10:00:00Z")),
+        Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")),
+        batchId);
+    Flyway.configure().dataSource(jdbc.getDataSource()).load().migrate();
+    assertEquals(
+        "audit_archive_y2025m09",
+        jdbc.queryForObject(
+            "SELECT tableoid::regclass::text FROM audit_archive WHERE id=?", String.class, id));
+    assertEquals(
+        "ROLE_GRANTED",
+        jdbc.queryForObject("SELECT action FROM audit_archive WHERE id=?", String.class, id));
   }
 
   @AfterAll

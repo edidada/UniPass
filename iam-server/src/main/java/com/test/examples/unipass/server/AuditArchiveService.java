@@ -6,6 +6,9 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,9 +20,16 @@ import org.springframework.web.server.ResponseStatusException;
  * Moves audit rows older than the retention cutoff into audit_archive and keeps a per-batch SHA-256
  * digest so a restore can prove integrity first. Rows are moved (not deleted), and a restore is
  * idempotent.
+ *
+ * <p>audit_archive is range-partitioned per UTC month (V21). Every archival transaction first takes
+ * a transaction-scoped advisory lock so manual archives and scheduled workers never interleave,
+ * then lazily creates only the month partitions that actually hold candidates in that batch.
  */
 @Service
 public final class AuditArchiveService {
+  private static final DateTimeFormatter UTC_BOUND =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'+00:00'").withZone(ZoneOffset.UTC);
+
   public record Batch(UUID id, Instant cutoff, long rows, String digest, Instant createdAt) {}
 
   public record Verification(UUID id, long rows, boolean intact) {}
@@ -42,6 +52,8 @@ public final class AuditArchiveService {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Batch size out of range");
     return tx.execute(
         status -> {
+          serializeArchiveTransaction();
+          ensureMonthPartitions(cutoff, maxRows);
           UUID batchId = UUID.randomUUID();
           Timestamp at = Timestamp.from(clock.instant());
           int moved =
@@ -70,6 +82,48 @@ public final class AuditArchiveService {
               at);
           return new Batch(batchId, cutoff, moved, digest, at.toInstant());
         });
+  }
+
+  /**
+   * One transaction-scoped advisory lock serializes every archival transaction (scheduled or
+   * manual) across instances; it is released on commit or rollback, so it never spans batches.
+   */
+  private void serializeArchiveTransaction() {
+    jdbc.queryForList(
+        "SELECT pg_advisory_xact_lock(hashtextextended('unipass.audit.archive-write', 131))");
+  }
+
+  /**
+   * Creates one partition per UTC month that actually holds candidates of this batch. Empty months
+   * never produce DDL, so a long retention window does not flood the catalog with partitions.
+   */
+  private void ensureMonthPartitions(Instant cutoff, int maxRows) {
+    List<String> months =
+        jdbc.query(
+            """
+            SELECT DISTINCT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM') AS month
+            FROM (SELECT created_at FROM auth_audit WHERE created_at < ? ORDER BY created_at, id LIMIT ?) candidates
+            """,
+            (r, n) -> r.getString("month"),
+            Timestamp.from(cutoff),
+            maxRows);
+    for (String month : months) createMonthPartition(YearMonth.parse(month));
+  }
+
+  private void createMonthPartition(YearMonth month) {
+    String name = String.format("audit_archive_y%04dm%02d", month.getYear(), month.getMonthValue());
+    Instant start = month.atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+    Instant end = month.plusMonths(1).atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+    // Bounds are inlined literals: PostgreSQL rejects parameters in DDL. The month name is
+    // generated from YearMonth, so the identifier contains digits only.
+    jdbc.update(
+        "CREATE TABLE IF NOT EXISTS "
+            + name
+            + " PARTITION OF audit_archive FOR VALUES FROM ('"
+            + UTC_BOUND.format(start)
+            + "') TO ('"
+            + UTC_BOUND.format(end)
+            + "')");
   }
 
   public List<Batch> batches(int limit) {
@@ -106,7 +160,7 @@ public final class AuditArchiveService {
                 INSERT INTO auth_audit(id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at)
                 SELECT id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at
                 FROM audit_archive WHERE batch_id=? ORDER BY created_at, id
-                ON CONFLICT (id) DO NOTHING
+                ON CONFLICT (id, created_at) DO NOTHING
                 """,
                 batchId));
   }
