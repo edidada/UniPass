@@ -151,18 +151,25 @@ public final class AuditArchiveService {
   /** Restores an intact batch into auth_audit; already-present rows are skipped (idempotent). */
   public int restore(UUID batchId) {
     Batch batch = batch(batchId);
-    if (!digest(batchId).equals(batch.digest()))
-      throw new ResponseStatusException(HttpStatus.CONFLICT, "Archive integrity check failed");
     return tx.execute(
-        status ->
-            jdbc.update(
-                """
-                INSERT INTO auth_audit(id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at)
-                SELECT id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at
-                FROM audit_archive WHERE batch_id=? ORDER BY created_at, id
-                ON CONFLICT (id, created_at) DO NOTHING
-                """,
-                batchId));
+        status -> {
+          // Restores share the archival transaction lock so a concurrent restore or archive never
+          // races the existence check or partition DDL below.
+          serializeArchiveTransaction();
+          if (!digest(batchId).equals(batch.digest()))
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "Archive integrity check failed");
+          return jdbc.update(
+              """
+              INSERT INTO auth_audit(id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at)
+              SELECT a.id,a.user_id,a.action,a.trace_id,a.login_id,a.result,a.client_id,a.source_ip,a.operation_id,a.detail,a.created_at
+              FROM audit_archive a
+              WHERE a.batch_id=?
+                AND NOT EXISTS (SELECT 1 FROM auth_audit l WHERE l.id=a.id)
+              ORDER BY a.created_at, a.id
+              """,
+              batchId);
+        });
   }
 
   private Batch batch(UUID batchId) {

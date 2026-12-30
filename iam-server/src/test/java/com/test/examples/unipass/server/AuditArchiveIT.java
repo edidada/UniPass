@@ -241,7 +241,7 @@ class AuditArchiveIT {
 
   private List<String> monthPartitionNames() {
     return jdbc.queryForList(
-        "SELECT relname FROM pg_class WHERE relname LIKE 'audit_archive_y%' ORDER BY relname",
+        "SELECT relname FROM pg_class WHERE relkind='r' AND relname LIKE 'audit_archive_y%' ORDER BY relname",
         String.class);
   }
 
@@ -331,10 +331,11 @@ class AuditArchiveIT {
     UUID id = UUID.randomUUID();
     UUID batchId = UUID.randomUUID();
     jdbc.update(
-        "INSERT INTO audit_archive(id,action,trace_id,created_at,archived_at,batch_id) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO audit_archive(id,action,trace_id,result,detail,created_at,archived_at,batch_id) VALUES (?,?,?,?, '{}'::jsonb,?,?,?)",
         id,
         "ROLE_GRANTED",
         UUID.randomUUID(),
+        "SUCCESS",
         Timestamp.from(Instant.parse("2025-09-15T10:00:00Z")),
         Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")),
         batchId);
