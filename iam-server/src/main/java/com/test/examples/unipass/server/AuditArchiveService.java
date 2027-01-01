@@ -1,8 +1,5 @@
 package com.test.examples.unipass.server;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
@@ -72,7 +69,7 @@ public final class AuditArchiveService {
                   at,
                   batchId);
           if (moved == 0) return null;
-          String digest = digest(batchId);
+          String digest = AuditDigest.compute(jdbc, "audit_archive", batchId);
           jdbc.update(
               "INSERT INTO audit_archive_batch(id,cutoff,rows,digest,created_at) VALUES (?,?,?,?,?)",
               batchId,
@@ -88,7 +85,7 @@ public final class AuditArchiveService {
    * One transaction-scoped advisory lock serializes every archival transaction (scheduled or
    * manual) across instances; it is released on commit or rollback, so it never spans batches.
    */
-  private void serializeArchiveTransaction() {
+  void serializeArchiveTransaction() {
     jdbc.queryForList(
         "SELECT pg_advisory_xact_lock(hashtextextended('unipass.audit.archive-write', 131))");
   }
@@ -107,10 +104,10 @@ public final class AuditArchiveService {
             (r, n) -> r.getString("month"),
             Timestamp.from(cutoff),
             maxRows);
-    for (String month : months) createMonthPartition(YearMonth.parse(month));
+    for (String month : months) ensureMonthPartition(YearMonth.parse(month));
   }
 
-  private void createMonthPartition(YearMonth month) {
+  void ensureMonthPartition(YearMonth month) {
     String name = String.format("audit_archive_y%04dm%02d", month.getYear(), month.getMonthValue());
     Instant start = month.atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
     Instant end = month.plusMonths(1).atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant();
@@ -144,7 +141,7 @@ public final class AuditArchiveService {
   /** Recomputes the digest from the stored rows; a mismatch means the archive was altered. */
   public Verification verify(UUID batchId) {
     Batch batch = batch(batchId);
-    String current = digest(batchId);
+    String current = AuditDigest.compute(jdbc, "audit_archive", batchId);
     return new Verification(batchId, batch.rows(), current.equals(batch.digest()));
   }
 
@@ -172,7 +169,7 @@ public final class AuditArchiveService {
         });
   }
 
-  private Batch batch(UUID batchId) {
+  Batch batch(UUID batchId) {
     List<Batch> rows =
         jdbc.query(
             "SELECT id,cutoff,rows,digest,created_at FROM audit_archive_batch WHERE id=?",
@@ -187,41 +184,5 @@ public final class AuditArchiveService {
     if (rows.isEmpty())
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Archive batch unavailable");
     return rows.get(0);
-  }
-
-  private String digest(UUID batchId) {
-    MessageDigest sha;
-    try {
-      sha = MessageDigest.getInstance("SHA-256");
-    } catch (NoSuchAlgorithmException impossible) {
-      throw new IllegalStateException(impossible);
-    }
-    jdbc.query(
-        """
-                SELECT id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail::text AS detail,created_at
-                FROM audit_archive WHERE batch_id=? ORDER BY created_at, id
-                """,
-        r -> {
-          String line =
-              String.join(
-                  "\u001f",
-                  r.getString("id"),
-                  String.valueOf(r.getObject("user_id", UUID.class)),
-                  r.getString("action"),
-                  r.getString("trace_id"),
-                  String.valueOf(r.getObject("login_id", UUID.class)),
-                  r.getString("result"),
-                  String.valueOf(r.getString("client_id")),
-                  String.valueOf(r.getString("source_ip")),
-                  String.valueOf(r.getObject("operation_id", UUID.class)),
-                  r.getString("detail"),
-                  r.getTimestamp("created_at").toInstant().toString());
-          sha.update(line.getBytes(StandardCharsets.UTF_8));
-          sha.update((byte) '\n');
-        },
-        batchId);
-    StringBuilder hex = new StringBuilder(64);
-    for (byte value : sha.digest()) hex.append(String.format("%02x", value));
-    return hex.toString();
   }
 }

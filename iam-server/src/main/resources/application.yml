@@ -54,6 +54,10 @@ unipass:
       enabled: ${UNIPASS_AUDIT_ARCHIVE_ENABLED:false}
       interval: ${UNIPASS_AUDIT_ARCHIVE_INTERVAL:PT30M}
       initial-delay: ${UNIPASS_AUDIT_ARCHIVE_INITIAL_DELAY:PT1M}
+    cold-store:
+      url: ${UNIPASS_AUDIT_COLD_URL:}
+      username: ${UNIPASS_AUDIT_COLD_USER:}
+      password: ${UNIPASS_AUDIT_COLD_PASSWORD:}
   recovery:
     email:
       enabled: ${UNIPASS_RECOVERY_EMAIL_ENABLED:false}

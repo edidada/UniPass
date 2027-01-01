@@ -34,6 +34,14 @@ public class CoreConfiguration {
   }
 
   @Bean
+  AuditColdStore coldStore(Environment env) {
+    return new AuditColdStore(
+        env.getProperty("unipass.audit.cold-store.url", ""),
+        env.getProperty("unipass.audit.cold-store.username", ""),
+        env.getProperty("unipass.audit.cold-store.password", ""));
+  }
+
+  @Bean
   ClientRegistrationService clientRegistration(
       RegisteredClientRepository clients, Environment env) {
     return new ClientRegistrationService(

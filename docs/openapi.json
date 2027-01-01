@@ -2081,6 +2081,102 @@
           }
         }
       }
+    },
+    "/api/admin/console/audit/archive/{batchId}/cold": {
+      "get": {
+        "operationId": "auditColdArchiveStatus",
+        "description": "Reports whether the batch exists in the optional cross-database cold audit store, its row count and whether the cold copy still matches the recorded SHA-256 digest. Requires ROLE_SYSTEM_ADMIN or ROLE_ADMIN_AUDIT; returns 503 when the cold store is not configured.",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cold copy status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditColdStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Rejected"
+          }
+        }
+      }
+    },
+    "/api/admin/console/audit/archive/{batchId}/cold/export": {
+      "post": {
+        "operationId": "exportAuditArchiveToColdStore",
+        "description": "Copies one live archive batch to the configured separate cold database after verifying the live digest. The cold copy is verified against the same SHA-256 digest before success is reported; a mismatch removes the copy and returns 409. A matching existing cold copy is reused idempotently. Requires ROLE_SYSTEM_ADMIN with recent password and MFA; success writes AUDIT_COLD_EXPORTED in the main audit table. Returns 503 when the cold store is not configured or unavailable.",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cold copy status after export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditColdStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Rejected"
+          }
+        }
+      }
+    },
+    "/api/admin/console/audit/archive/{batchId}/cold/import": {
+      "post": {
+        "operationId": "importAuditArchiveFromColdStore",
+        "description": "Rehydrates a cold batch into the live archive tables after verifying the cold digest. Existing identical live rows are kept (idempotent); conflicting batch metadata or a digest mismatch rolls the transaction back (409). Month partitions for the cold rows are created lazily. Restoring into auth_audit remains a separate explicit restore call. Requires ROLE_SYSTEM_ADMIN with recent password and MFA; success writes AUDIT_COLD_IMPORTED in the same transaction. Returns 503 when the cold store is not configured or unavailable.",
+        "parameters": [
+          {
+            "name": "batchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rows inserted into the live archive and total batch rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditColdImported"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Rejected"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2918,6 +3014,53 @@
           },
           "intact": {
             "type": "boolean"
+          }
+        }
+      },
+      "AuditColdStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "exported",
+          "rows",
+          "intact",
+          "exportedAt"
+        ],
+        "properties": {
+          "exported": {
+            "type": "boolean"
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "intact": {
+            "type": "boolean"
+          },
+          "exportedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "AuditColdImported": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "insertedArchiveRows",
+          "rows"
+        ],
+        "properties": {
+          "insertedArchiveRows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }
