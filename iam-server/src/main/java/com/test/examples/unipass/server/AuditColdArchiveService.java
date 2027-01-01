@@ -32,7 +32,7 @@ public final class AuditColdArchiveService {
       "id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail::text AS detail,created_at,archived_at,batch_id";
   private static final String INSERT_COLUMNS =
       "id,user_id,action,trace_id,login_id,result,client_id,source_ip,operation_id,detail,created_at,archived_at,batch_id";
-  private static final String ROW_PLACEHOLDERS = "?,?,?,?,?,?,?,?,?,?,?,?,?";
+  private static final String ROW_PLACEHOLDERS = "?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?";
 
   public record Imported(int insertedArchiveRows, long rows) {}
 
@@ -344,7 +344,7 @@ public final class AuditColdArchiveService {
     } catch (ResponseStatusException rejected) {
       throw rejected;
     } catch (RuntimeException unavailable) {
-      LOG.warn("Cold audit store operation failed", unavailable);
+      LOG.warn("Cold audit store unavailable ({})", unavailable.getClass().getSimpleName());
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Cold store unavailable");
     }
   }
