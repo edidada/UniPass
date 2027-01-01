@@ -14,7 +14,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
-import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -336,12 +335,16 @@ public final class AuditColdArchiveService {
     ps.setObject(13, row.batchId());
   }
 
+  private static final org.slf4j.Logger LOG =
+      org.slf4j.LoggerFactory.getLogger(AuditColdArchiveService.class);
+
   private static <T> T coldCall(java.util.function.Supplier<T> action) {
     try {
       return action.get();
     } catch (ResponseStatusException rejected) {
       throw rejected;
-    } catch (DataAccessException unavailable) {
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Cold audit store operation failed", unavailable);
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Cold store unavailable");
     }
   }
