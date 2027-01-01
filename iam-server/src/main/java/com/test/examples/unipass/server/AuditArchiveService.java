@@ -153,7 +153,7 @@ public final class AuditArchiveService {
           // Restores share the archival transaction lock so a concurrent restore or archive never
           // races the existence check or partition DDL below.
           serializeArchiveTransaction();
-          if (!digest(batchId).equals(batch.digest()))
+          if (!AuditDigest.compute(jdbc, "audit_archive", batchId).equals(batch.digest()))
             throw new ResponseStatusException(
                 HttpStatus.CONFLICT, "Archive integrity check failed");
           return jdbc.update(
